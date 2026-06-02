@@ -1,0 +1,550 @@
+---
+title: "SPATIAL REG"
+author: "Rakan"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# 1. Load Package
+
+```{r}
+library(tidyverse)
+library(readxl)
+library(lmtest)
+library(car)
+library(spdep)
+library(spatialreg)
+library(sf)
+library(dplyr)
+library(ggplot2)
+library(ggrepel)
+library(geodata)
+library(scales)
+library(stringr)
+```
+
+# 2. Input Data
+
+```{r}
+se <- read_excel("D:/Pictures/Screenshots/SEC GAS (3).xlsx", sheet = "Kesehatan 2024")
+se
+str(se)
+names(se)
+```
+
+# 3. Definisi Variabel
+
+```{r}
+# Variabel dependen
+Y <- se$AHH
+
+# Variabel independen
+X1 <- se$`Jumlah Puskesmas`
+X2 <- se$`Jumlah Rumah Sakit Umum`
+X3 <- se$`Jumlah Dokter (Keseluruhan)`
+X4 <- se$`Jumlah Penduduk`
+X5 <- se$`Prevalensi Balita Stunting`
+X6 <- se$IPM
+X7 <- se$`Jumlah Penduduk Miskin (September)`
+X8 <- se$`Persentase Akses Sanitasi Layak`
+X9 <- se$HLS
+
+# Koordinat spasial
+coords <- cbind(
+  se$Longitude,
+  se$Latitude
+)
+```
+
+# 4. Statistik Deskriptif
+
+```{r}
+## Statistik Deskriptif
+summary(data.frame(Y, X1, X2, X3, X4, X5, X6, X7, X8, X9))
+
+## Matriks Korelasi
+cor(data.frame(Y, X1, X2, X3, X4, X5, X6, X7, X8, X9))
+```
+
+# 5. Scatter Plot Beberapa Variabel
+
+```{r}
+# Scatter Plot X1 (Jumlah Puskesmas) vs Y
+ggplot(se, aes(x = X3, y = Y)) +
+  geom_point(size = 3, color = "steelblue") +
+  geom_smooth(method = "lm", se = FALSE, color = "orange") +
+  labs(
+    title = "Hubungan Angka Harapan Hidup Laki-laki dan Jumlah Dokter",
+    x = "Jumlah Dokter",
+    y = "Angka Harapan Hidup Laki-laki"
+  ) +
+  theme_minimal()
+
+# Scatter Plot X2 (Jumlah RS Umum) vs Y
+ggplot(se, aes(x = X5, y = Y)) +
+  geom_point(size = 3, color = "steelblue") +
+  geom_smooth(method = "lm", se = FALSE, color = "orange") +
+  labs(
+    title = "Hubungan Angka Harapan Hidup Laki-laki dan Prevalensi Stunting",
+    x = "Prevalensi stunting",
+    y = "Angka Harapan Hidup Laki-laki"
+  ) +
+  theme_minimal()
+```
+
+# 6. Persebaran Peta AHH
+
+```{r}
+#========================================================
+# 1. KATEGORISASI AHH
+#========================================================
+dt <- se %>%
+  mutate(
+    Kategori_AHH = case_when(
+      AHH < 65              ~ "< 65\n(Rendah)",
+      AHH >= 65 & AHH < 68 ~ "[65, 68)\n(Cukup)",
+      AHH >= 68 & AHH < 71 ~ "[68, 71)\n(Sedang)",
+      AHH >= 71 & AHH < 73 ~ "[71, 73)\n(Tinggi)",
+      AHH >= 73             ~ "\u2265 73\n(Sangat Tinggi)"
+    ),
+    Kategori_AHH = factor(
+      Kategori_AHH,
+      levels = c(
+        "< 65\n(Rendah)",
+        "[65, 68)\n(Cukup)",
+        "[68, 71)\n(Sedang)",
+        "[71, 73)\n(Tinggi)",
+        "\u2265 73\n(Sangat Tinggi)"
+      )
+    )
+  )
+
+cat("\nDistribusi kategori AHH:\n")
+print(table(dt$Kategori_AHH))
+
+#========================================================
+# 2. DOWNLOAD SHAPEFILE INDONESIA LEVEL 1 (Provinsi)
+#    dari GADM — hanya diunduh sekali
+#========================================================
+cat("\nMengunduh shapefile Indonesia dari GADM...\n")
+cat("(Proses ini hanya terjadi sekali, harap tunggu)\n\n")
+
+idn_prov <- gadm(
+  country = "IDN",
+  level   = 1,
+  path    = tempdir()
+)
+
+idn_sf <- st_as_sf(idn_prov)
+
+cat("Jumlah provinsi dalam shapefile:", nrow(idn_sf), "\n")
+cat("Nama provinsi di shapefile:\n")
+print(sort(idn_sf$NAME_1))
+
+#========================================================
+# 3. SINKRONISASI NAMA PROVINSI
+#    (nama di data vs nama di shapefile GADM)
+#========================================================
+cat("\nNama provinsi di data penelitian:\n")
+print(sort(dt$Provinsi))
+
+# Tabel pencocokan manual
+# Format: nama_di_data = nama_di_shapefile_GADM
+penyesuaian_nama <- c(
+  "Aceh"                       = "Aceh",
+  "Sumatera Utara"             = "Sumatera Utara",
+  "Sumatera Barat"             = "Sumatera Barat",
+  "Riau"                       = "Riau",
+  "Jambi"                      = "Jambi",
+  "Sumatera Selatan"           = "Sumatera Selatan",
+  "Bengkulu"                   = "Bengkulu",
+  "Lampung"                    = "Lampung",
+  "Kepulauan Bangka Belitung"  = "Bangka-Belitung",
+  "Kepulauan Riau"             = "Kepulauan Riau",
+  "DKI Jakarta"                = "Jakarta Raya",
+  "Jawa Barat"                 = "Jawa Barat",
+  "Jawa Tengah"                = "Jawa Tengah",
+  "DI Yogyakarta"              = "Yogyakarta",
+  "Jawa Timur"                 = "Jawa Timur",
+  "Banten"                     = "Banten",
+  "Bali"                       = "Bali",
+  "Nusa Tenggara Barat"        = "Nusa Tenggara Barat",
+  "Nusa Tenggara Timur"        = "Nusa Tenggara Timur",
+  "Kalimantan Barat"           = "Kalimantan Barat",
+  "Kalimantan Tengah"          = "Kalimantan Tengah",
+  "Kalimantan Selatan"         = "Kalimantan Selatan",
+  "Kalimantan Timur"           = "Kalimantan Timur",
+  "Kalimantan Utara"           = "Kalimantan Utara",
+  "Sulawesi Utara"             = "Sulawesi Utara",
+  "Sulawesi Tengah"            = "Sulawesi Tengah",
+  "Sulawesi Selatan"           = "Sulawesi Selatan",
+  "Sulawesi Tenggara"          = "Sulawesi Tenggara",
+  "Gorontalo"                  = "Gorontalo",
+  "Sulawesi Barat"             = "Sulawesi Barat",
+  "Maluku"                     = "Maluku",
+  "Maluku Utara"               = "Maluku Utara",
+  "Papua"                      = "Papua",
+  "Papua Barat"                = "Papua Barat",
+  # Provinsi pemekaran — mungkin belum ada di GADM, akan muncul sebagai NA
+  "Papua Selatan"              = "Papua Selatan",
+  "Papua Tengah"               = "Papua Tengah",
+  "Papua Pegunungan"           = "Papua Pegunungan",
+  "Papua Barat Daya"           = "Papua Barat Daya"
+)
+
+dt <- dt %>%
+  mutate(
+    nama_match = penyesuaian_nama[Provinsi]
+  )
+
+#========================================================
+# 4. GABUNG SHAPEFILE DENGAN DATA
+#========================================================
+indonesia_merged <- idn_sf %>%
+  left_join(
+    dt %>% select(nama_match, Provinsi, AHH, Kategori_AHH),
+    by = c("NAME_1" = "nama_match")
+  )
+
+cat("\nHasil penggabungan:\n")
+print(
+  indonesia_merged %>%
+    st_drop_geometry() %>%
+    select(NAME_1, Provinsi, AHH, Kategori_AHH)
+)
+
+# Peringatan jika ada NA
+if (any(is.na(indonesia_merged$AHH))) {
+  cat("\n[PERINGATAN] Beberapa wilayah tidak cocok:\n")
+  print(
+    indonesia_merged %>%
+      filter(is.na(AHH)) %>%
+      st_drop_geometry() %>%
+      select(NAME_1)
+  )
+}
+
+#========================================================
+# 5. HITUNG CENTROID UNTUK LABEL
+#========================================================
+indonesia_centroid <- indonesia_merged %>%
+  filter(!is.na(AHH)) %>%
+  st_centroid() %>%
+  mutate(
+    lon = st_coordinates(.)[, 1],
+    lat = st_coordinates(.)[, 2]
+  )
+
+#========================================================
+# 6. PETA TEMATIK — VERSI KATEGORI
+#========================================================
+warna_kat <- c(
+  "< 65\n(Rendah)"           = "#08306b",  # biru sangat tua
+  "[65, 68)\n(Cukup)"        = "#4292c6",  # biru sedang
+  "[68, 71)\n(Sedang)"       = "#a1d99b",  # hijau muda
+  "[71, 73)\n(Tinggi)"       = "#fd8d3c",  # oranye
+  "\u2265 73\n(Sangat Tinggi)" = "#8b0000" # merah tua
+)
+
+peta_kategori <- ggplot(indonesia_merged) +
+  geom_sf(
+    aes(fill = Kategori_AHH),
+    color = "white",
+    linewidth = 0.3
+  ) +
+  geom_label_repel(
+    data        = indonesia_centroid,
+    aes(x = lon, y = lat, label = paste0(Provinsi, "\n", AHH)),
+    size        = 1.8,
+    fontface    = "bold",
+    fill        = alpha("white", 0.70),
+    label.size  = 0.1,
+    box.padding = 0.25,
+    point.padding = 0.15,
+    max.overlaps = 30,
+    seed        = 42
+  ) +
+  scale_fill_manual(
+    values = warna_kat,
+    na.value = "grey80",
+    name   = "AHH (tahun)",
+    labels = c(
+      paste0("< 65    (n=", sum(dt$Kategori_AHH == "< 65\n(Rendah)",             na.rm = TRUE), ")"),
+      paste0("[65,68) (n=", sum(dt$Kategori_AHH == "[65, 68)\n(Cukup)",          na.rm = TRUE), ")"),
+      paste0("[68,71) (n=", sum(dt$Kategori_AHH == "[68, 71)\n(Sedang)",         na.rm = TRUE), ")"),
+      paste0("[71,73) (n=", sum(dt$Kategori_AHH == "[71, 73)\n(Tinggi)",         na.rm = TRUE), ")"),
+      paste0("\u2265 73  (n=", sum(dt$Kategori_AHH == "\u2265 73\n(Sangat Tinggi)", na.rm = TRUE), ")")
+    )
+  ) +
+  labs(
+    title    = "Peta Tematik Angka Harapan Hidup (AHH)",
+    subtitle = "Provinsi di Indonesia, 2024",
+    caption  = "Sumber: BPS Indonesia",
+    x        = "Bujur (\u00b0BT)",
+    y        = "Lintang (\u00b0LS/LU)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title      = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle   = element_text(size = 10, hjust = 0.5, color = "grey40"),
+    plot.caption    = element_text(size = 8, color = "grey50"),
+    legend.position = "right",
+    legend.title    = element_text(face = "bold", size = 10),
+    legend.text     = element_text(size = 9),
+    legend.key.size = unit(0.8, "cm"),
+    panel.grid.major = element_line(color = "grey90", linewidth = 0.3),
+    axis.text       = element_text(size = 7)
+  )
+
+print(peta_kategori)
+
+ggsave(
+  filename = "Peta_AHH_Kategori_Indonesia.png",
+  plot     = peta_kategori,
+  width    = 16,
+  height   = 8,
+  dpi      = 300
+)
+cat("\nPeta kategori tersimpan: Peta_AHH_Kategori_Indonesia.png\n")
+
+#========================================================
+# 7. PETA TEMATIK — VERSI GRADIEN (kontinu)
+#========================================================
+peta_gradien <- ggplot(indonesia_merged) +
+  geom_sf(
+    aes(fill = AHH),
+    color    = "white",
+    linewidth = 0.3
+  ) +
+  geom_label_repel(
+    data        = indonesia_centroid,
+    aes(x = lon, y = lat, label = paste0(Provinsi, "\n", AHH)),
+    size        = 1.8,
+    fontface    = "bold",
+    fill        = alpha("white", 0.70),
+    label.size  = 0.1,
+    box.padding = 0.25,
+    point.padding = 0.15,
+    max.overlaps = 30,
+    seed        = 42
+  ) +
+  scale_fill_gradient2(
+    low      = "#08306b",
+    mid      = "#74c476",
+    high     = "#8b0000",
+    midpoint = median(dt$AHH, na.rm = TRUE),
+    na.value = "grey80",
+    name     = "AHH\n(tahun)",
+    labels   = number_format(accuracy = 0.01)
+  ) +
+  labs(
+    title    = "Peta Sebaran Angka Harapan Hidup (AHH)",
+    subtitle = "Provinsi di Indonesia, 2024 (Gradien Kontinu)",
+    caption  = "Sumber: BPS Indonesia",
+    x        = "Bujur (\u00b0BT)",
+    y        = "Lintang (\u00b0LS/LU)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title      = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle   = element_text(size = 10, hjust = 0.5, color = "grey40"),
+    plot.caption    = element_text(size = 8, color = "grey50"),
+    legend.position = "right",
+    legend.title    = element_text(face = "bold", size = 10),
+    panel.grid.major = element_line(color = "grey90", linewidth = 0.3),
+    axis.text       = element_text(size = 7)
+  )
+
+print(peta_gradien)
+
+ggsave(
+  filename = "Peta_AHH_Gradien_Indonesia.png",
+  plot     = peta_gradien,
+  width    = 16,
+  height   = 8,
+  dpi      = 300
+)
+cat("Peta gradien tersimpan: Peta_AHH_Gradien_Indonesia.png\n")
+```
+
+# 7. Model OLS
+
+```{r}
+## Estimasi Model OLS
+ols_model <- lm(
+  Y ~ X1 + X3 + X5 + X8 + X9,
+  data = se
+)
+summary(ols_model)
+
+
+## Nilai AIC dan BIC OLS
+AIC(ols_model)
+BIC(ols_model)
+```
+
+# 8. Uji Asumsi Klasik OLS
+
+```{r}
+## Uji Normalitas
+shapiro.test(residuals(ols_model))
+
+## Uji Heteroskedastisitas
+bptest(ols_model)
+
+## Uji Multikolinearitas
+vif(ols_model)
+
+## Uji Autokorelasi
+dwtest(ols_model)
+```
+
+# 9. Pembentukan Bobot Spasial
+
+```{r}
+coords_mat <- as.matrix(coords)
+
+# KNN
+listw_knn2 <- nb2listw(knn2nb(knearneigh(coords_mat, k=2)), style="W")
+listw_knn3 <- nb2listw(knn2nb(knearneigh(coords_mat, k=3)), style="W")
+listw_knn4 <- nb2listw(knn2nb(knearneigh(coords_mat, k=4)), style="W")
+listw_knn5 <- nb2listw(knn2nb(knearneigh(coords_mat, k=5)), style="W")
+
+# IDW
+listw_idw2 <- nb2listw(knn2nb(knearneigh(coords_mat, k=2)), glist=lapply(nbdists(knn2nb(knearneigh(coords_mat, k=2)), coords_mat), function(x) 1/x), style="W")
+listw_idw3 <- nb2listw(knn2nb(knearneigh(coords_mat, k=3)), glist=lapply(nbdists(knn2nb(knearneigh(coords_mat, k=3)), coords_mat), function(x) 1/x), style="W")
+listw_idw4 <- nb2listw(knn2nb(knearneigh(coords_mat, k=4)), glist=lapply(nbdists(knn2nb(knearneigh(coords_mat, k=4)), coords_mat), function(x) 1/x), style="W")
+listw_idw5 <- nb2listw(knn2nb(knearneigh(coords_mat, k=5)), glist=lapply(nbdists(knn2nb(knearneigh(coords_mat, k=5)), coords_mat), function(x) 1/x), style="W")
+
+# LM Test semua bobot
+ols_model <- lm(Y ~ X5 + X6, data = se)
+for(nm in c("knn2","knn3","knn4","knn5","idw2","idw3","idw4","idw5")) {
+  lw <- get(paste0("listw_", nm))
+  res <- lm.RStests(ols_model, lw, test=c("RSerr","RSlag"))
+  cat(nm, "| RSerr p:", round(res$RSerr$p.value,4), "| RSlag p:", round(res$RSlag$p.value,4), "\n")
+}
+```
+
+# 10. Uji Moran's I
+
+```{r}
+# Uji Moran's I semua variabel
+MY  <- moran.test(Y,  listw_idw3)
+MX1 <- moran.test(X1, listw_idw3)
+MX2 <- moran.test(X2, listw_idw3)
+MX3 <- moran.test(X3, listw_idw3)
+MX4 <- moran.test(X4, listw_idw3)
+MX5 <- moran.test(X5, listw_idw3)
+MX6 <- moran.test(X6, listw_idw3)
+MX7 <- moran.test(X7, listw_idw3)
+MX8 <- moran.test(X8, listw_idw3)
+MX9 <- moran.test(X9, listw_idw3)
+
+moran_summary <- data.frame(
+  Variabel = c(
+    " (Y)",
+    " (X1)",
+    " (X2)",
+    " (X3)",
+    " (X4)",
+    " (X5)",
+    " (X6)",
+    " (X7)",
+    " (X8)", 
+    "(X9)"
+  ),
+  Moran_I     = c(MY$estimate[1], MX1$estimate[1], MX2$estimate[1], MX3$estimate[1],
+                  MX4$estimate[1], MX5$estimate[1], MX6$estimate[1], MX7$estimate[1], MX8$estimate[1], MX9$estimate[1]),
+  Expectation = c(MY$estimate[2], MX1$estimate[2], MX2$estimate[2], MX3$estimate[2],
+                  MX4$estimate[2], MX5$estimate[2], MX6$estimate[2], MX7$estimate[2], MX8$estimate[2], MX9$estimate[2]),
+  Variance    = c(MY$estimate[3], MX1$estimate[3], MX2$estimate[3], MX3$estimate[3],
+                  MX4$estimate[3], MX5$estimate[3], MX6$estimate[3], MX7$estimate[3], MX8$estimate[3], MX9$estimate[3]),
+  Z_score     = c(MY$statistic, MX1$statistic, MX2$statistic, MX3$statistic,
+                  MX4$statistic, MX5$statistic, MX6$statistic, MX7$statistic, MX8$statistic, MX9$statistic),
+  p_value     = c(MY$p.value, MX1$p.value, MX2$p.value, MX3$p.value,
+                  MX4$p.value, MX5$p.value, MX6$p.value, MX7$p.value, MX8$p.value, MX9$p.value),
+  Kesimpulan  = ifelse(
+    c(MY$p.value, MX1$p.value, MX2$p.value, MX3$p.value,
+      MX4$p.value, MX5$p.value, MX6$p.value, MX7$p.value, MX8$p.value, MX9$p.value) < 0.05,
+    "Signifikan", "Tidak Signifikan"
+  )
+)
+
+moran_summary
+
+## Moran Scatterplot
+moran.plot(Y, listw_idw3)
+```
+
+# 11. Model SAR
+
+```{r}
+## Estimasi Model SAR
+sar_model <- lagsarlm(
+  Y ~ X1 + X3 + X5 + X8 + X9,
+  data = se,
+  listw = listw_idw3
+)
+summary(sar_model)
+
+## Nilai AIC dan BIC SAR
+AIC(sar_model)
+BIC(sar_model)
+```
+
+# 12. Model SEM
+
+```{r}
+## Estimasi Model SEM
+sem_model <- errorsarlm(
+  Y ~ X1 + X3 + X5 + X8 + X9,
+  data = se,
+  listw = listw_idw3
+)
+summary(sem_model)
+
+## Nilai AIC dan BIC SEM
+AIC(sem_model)
+BIC(sem_model)
+```
+
+# 13. Perbandingan Model
+
+```{r}
+comparison_model <- data.frame(
+  Model = c("OLS", "SAR", "SEM"),
+  AIC = c(
+    AIC(ols_model),
+    AIC(sar_model),
+    AIC(sem_model)
+  ),
+  BIC = c(
+    BIC(ols_model),
+    BIC(sar_model),
+    BIC(sem_model)
+  )
+)
+comparison_model
+```
+
+# 14. Model Terbaik
+
+```{r}
+best_model <- comparison_model$Model[
+  which.min(comparison_model$AIC)
+]
+best_model
+```
+
+# 15. Interpretasi
+
+```{r}
+## Interpretasi Model OLS
+summary(ols_model)$coefficients
+
+## Interpretasi Model SAR
+summary(sar_model)
+
+## Interpretasi Model SEM
+summary(sem_model)
+```
